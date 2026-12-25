@@ -318,6 +318,7 @@ jobs:
         with:
           name: eclipse-phase3.5-linux-efi-image-${{ github.run_id }}
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 14
           path: |
             /tmp/eclipse-linux-out/arch/arm64/boot/Image
