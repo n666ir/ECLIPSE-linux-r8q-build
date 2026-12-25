@@ -26,6 +26,9 @@ jobs:
       SOURCE_DIR: /tmp/eclipse-linux-src
       OUTPUT_DIR: /tmp/eclipse-linux-out
       ECLIPSE_MANIFEST_PATH: ${{ github.workspace }}/build-manifest.json
+      ECLIPSE_ATTESTATION_MODE: ${{ vars.ECLIPSE_ATTESTATION_MODE || 'unavailable' }}
+      ECLIPSE_ATTESTATION_UNAVAILABLE_REASON: ${{ vars.ECLIPSE_ATTESTATION_UNAVAILABLE_REASON || 'GitHub reported that artifact attestations are unavailable for this user-owned private repository.' }}
+      ECLIPSE_ATTESTATION_STATUS_PATH: ${{ github.workspace }}/attestation-status.json
       CONFIG_SHA256: a3f49fbd3593b6bc8ef60a080e239baa9de1ad0ce0b80e55aca84e1881b0c0a7
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
@@ -474,7 +477,7 @@ jobs:
           echo "complete=true" >> "$GITHUB_OUTPUT"
 
       - name: Create signed Image provenance predicate
-        if: always() && steps.provenance_manifest.outputs.complete == 'true' && steps.artifact_preflight.outputs.complete == 'true'
+        if: always() && env.ECLIPSE_ATTESTATION_MODE == 'github' && steps.provenance_manifest.outputs.complete == 'true' && steps.artifact_preflight.outputs.complete == 'true'
         shell: bash
         env:
           ECLIPSE_REPOSITORY: ${{ github.repository }}
@@ -505,25 +508,76 @@ jobs:
 
       - name: Sign Image provenance with GitHub Artifact Attestations
         id: image_attestation
-        if: always() && steps.provenance_manifest.outputs.complete == 'true' && steps.artifact_preflight.outputs.complete == 'true'
+        if: always() && env.ECLIPSE_ATTESTATION_MODE == 'github' && steps.provenance_manifest.outputs.complete == 'true' && steps.artifact_preflight.outputs.complete == 'true'
+        continue-on-error: true
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: /tmp/eclipse-linux-out/arch/arm64/boot/Image
           predicate-type: https://eclipse.example/attestation/image-build/v1
           predicate-path: image-attestation-predicate.json
 
-      - name: Preserve signed attestation bundle
-        if: always() && steps.image_attestation.outputs.bundle-path != ''
+      - name: Preserve generated attestation bundle
+        id: attestation_bundle
+        if: always() && steps.image_attestation.outcome == 'success' && steps.image_attestation.outputs.bundle-path != ''
         shell: bash
         env:
           BUNDLE_PATH: ${{ steps.image_attestation.outputs.bundle-path }}
-        run: cp -- "$BUNDLE_PATH" "$GITHUB_WORKSPACE/image-attestation.bundle.json"
+        run: |
+          set -euo pipefail
+          if [ ! -f "$BUNDLE_PATH" ] || [ ! -s "$BUNDLE_PATH" ]; then
+            echo "FAIL: attestation action reported a bundle path that is missing, non-regular, or empty: $BUNDLE_PATH" >&2
+            exit 1
+          fi
+          cp -- "$BUNDLE_PATH" "$GITHUB_WORKSPACE/image-attestation.bundle.json"
+          if [ ! -f "$GITHUB_WORKSPACE/image-attestation.bundle.json" ] || \
+             [ ! -s "$GITHUB_WORKSPACE/image-attestation.bundle.json" ]; then
+            echo "FAIL: copied attestation bundle is missing, non-regular, or empty" >&2
+            exit 1
+          fi
 
-      - name: Upload complete build artifact
-        if: always() && steps.artifact_preflight.outputs.complete == 'true' && steps.image_attestation.outcome == 'success'
+      - name: Verify generated attestation bundle
+        id: attestation_verification
+        if: always() && steps.attestation_bundle.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          ECLIPSE_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-image-attestation.py \
+            --trusted-workflow-sha "$ECLIPSE_WORKFLOW_SHA" \
+            --bundle "$GITHUB_WORKSPACE/image-attestation.bundle.json" \
+            "$OUTPUT_DIR/arch/arm64/boot/Image" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/attestation-verification.txt"
+
+      - name: Write machine-readable attestation status
+        id: attestation_status
+        if: always()
+        shell: bash
+        env:
+          MANIFEST_VERIFIED: ${{ steps.provenance_manifest.outputs.complete }}
+          PREFLIGHT_COMPLETE: ${{ steps.artifact_preflight.outputs.complete }}
+          GENERATION_OUTCOME: ${{ steps.image_attestation.outcome }}
+          BUNDLE_OUTCOME: ${{ steps.attestation_bundle.outcome }}
+          VERIFICATION_OUTCOME: ${{ steps.attestation_verification.outcome }}
+        run: |
+          set -euo pipefail
+          python3 scripts/attestation_status.py \
+            --output "$ECLIPSE_ATTESTATION_STATUS_PATH" \
+            --github-output "$GITHUB_OUTPUT" \
+            --mode "$ECLIPSE_ATTESTATION_MODE" \
+            --manifest-verified "${MANIFEST_VERIFIED:-false}" \
+            --preflight-complete "${PREFLIGHT_COMPLETE:-false}" \
+            --generation-outcome "${GENERATION_OUTCOME:-skipped}" \
+            --bundle-outcome "${BUNDLE_OUTCOME:-skipped}" \
+            --verification-outcome "${VERIFICATION_OUTCOME:-skipped}" \
+            --unavailable-reason "$ECLIPSE_ATTESTATION_UNAVAILABLE_REASON"
+
+      - name: Upload cryptographically verified build artifact
+        if: always() && steps.provenance_manifest.outputs.complete == 'true' && steps.artifact_preflight.outputs.complete == 'true' && steps.attestation_status.outputs.status == 'verified'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: eclipse-phase3.5-linux-efi-image-${{ github.run_id }}
+          name: eclipse-phase3.5-linux-efi-image-attested-${{ github.run_id }}
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
@@ -537,12 +591,31 @@ jobs:
             ${{ env.ECLIPSE_MANIFEST_PATH }}
             image-attestation-predicate.json
             image-attestation.bundle.json
+            attestation-verification.txt
+            ${{ env.ECLIPSE_ATTESTATION_STATUS_PATH }}
 
-      - name: Upload diagnostics for incomplete or unsigned build
-        if: always() && (steps.artifact_preflight.outputs.complete != 'true' || steps.image_attestation.outcome != 'success')
+      - name: Upload integrity-only build artifact
+        if: always() && steps.provenance_manifest.outputs.complete == 'true' && steps.artifact_preflight.outputs.complete == 'true' && (steps.attestation_status.outputs.status == 'unavailable' || steps.attestation_status.outputs.status == 'failed')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: eclipse-phase3.5-linux-efi-diagnostics-incomplete-${{ github.run_id }}
+          name: eclipse-phase3.5-linux-efi-image-integrity-only-${{ github.run_id }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            /tmp/eclipse-linux-out/arch/arm64/boot/Image
+            /tmp/eclipse-linux-out/.config
+            config/r8q-efi.config
+            build-environment.json
+            build.log
+            inspection-report.txt
+            ${{ env.ECLIPSE_MANIFEST_PATH }}
+            ${{ env.ECLIPSE_ATTESTATION_STATUS_PATH }}
+
+      - name: Upload diagnostics for unverified manifest
+        if: always() && (steps.provenance_manifest.outputs.complete != 'true' || steps.artifact_preflight.outputs.complete != 'true')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: eclipse-phase3.5-linux-efi-diagnostics-${{ github.run_id }}
           if-no-files-found: warn
           retention-days: 14
           path: |
@@ -551,4 +624,12 @@ jobs:
             build.log
             inspection-report.txt
             ${{ env.ECLIPSE_MANIFEST_PATH }}
+            ${{ env.ECLIPSE_ATTESTATION_STATUS_PATH }}
+
+      - name: Fail run when attestation status is failed
+        if: always() && steps.attestation_status.outputs.status == 'failed'
+        shell: bash
+        run: |
+          echo "FAIL: attestation status is failed; inspect attestation-status.json and prior step logs" >&2
+          exit 1
 

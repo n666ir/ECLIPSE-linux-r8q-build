@@ -49,7 +49,7 @@ class ManifestPathTests(unittest.TestCase):
         self.assertIn('manifest_path="$ECLIPSE_MANIFEST_PATH"', workflow)
         self.assertIn('--manifest "$manifest_path"', workflow)
         self.assertIn('"$ECLIPSE_MANIFEST_PATH"', workflow)
-        self.assertEqual(workflow.count("${{ env.ECLIPSE_MANIFEST_PATH }}"), 2)
+        self.assertEqual(workflow.count("${{ env.ECLIPSE_MANIFEST_PATH }}"), 3)
         self.assertIn(
             "steps.provenance_manifest.outputs.complete == 'true' && "
             "steps.artifact_preflight.outputs.complete == 'true'",
