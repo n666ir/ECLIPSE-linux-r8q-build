@@ -31,6 +31,36 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Reclaim disposable runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage before cleanup:"
+          df -h / "$RUNNER_TEMP"
+
+          # Remove only unrelated preinstalled SDK/tool payloads. The job uses
+          # Git, Bash, Python, make, and the AArch64 cross compiler, none of
+          # which are under these paths.
+          for path in \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/share/chromium; do
+            if [ -e "$path" ]; then
+              echo "Removing disposable runner payload: $path"
+              sudo rm -rf -- "$path"
+            fi
+          done
+
+          # Clear package download metadata and user-level caches, not tools.
+          sudo apt-get clean
+          sudo rm -rf -- /var/lib/apt/lists/*
+          rm -rf -- "$HOME/.cache" "$HOME/.npm"
+
+          echo "Disk usage after cleanup:"
+          df -h / "$RUNNER_TEMP"
+
       - name: Install Linux build prerequisites
         run: |
           sudo apt-get update
