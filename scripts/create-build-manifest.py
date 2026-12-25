@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Create a complete ECLIPSE Linux Image provenance manifest."""
 
-import datetime
 import hashlib
 import json
 import os
@@ -10,6 +9,13 @@ import re
 import subprocess
 import sys
 import tempfile
+
+from deterministic_build_metadata import (
+    TIMESTAMP_DERIVATION,
+    timestamp_for_epoch,
+    validate_deterministic_metadata,
+)
+from build_environment import effective_environment, validate_fingerprint
 
 
 def fail(message):
@@ -56,12 +62,57 @@ def main():
     input_config = nonempty_file(workspace / "config/r8q-efi.config")
     build_log = nonempty_file(workspace / "build.log")
     inspection_report = nonempty_file(workspace / "inspection-report.txt")
+    build_environment_path = nonempty_file(workspace / "build-environment.json")
+    try:
+        build_environment = json.loads(build_environment_path.read_text(encoding="utf-8"))
+        validate_fingerprint(build_environment)
+    except (OSError, json.JSONDecodeError, ValueError) as error:
+        fail(f"could not validate build environment fingerprint: {error}")
+    if build_environment["effective_environment"] != effective_environment(dict(os.environ)):
+        fail("build environment fingerprint differs from the effective manifest-step environment")
+    build_environment_hash = sha256(build_environment_path)
 
     source_commit = subprocess.check_output(
         ["git", "-C", str(source_dir), "rev-parse", "HEAD"], text=True
     ).strip().lower()
     if source_commit != expected_source:
         fail(f"checked-out source commit {source_commit} differs from expected {expected_source}")
+
+    try:
+        commit_timestamp_epoch = int(subprocess.check_output(
+            ["git", "-C", str(source_dir), "show", "-s", "--format=%ct", source_commit],
+            text=True,
+        ).strip(), 10)
+        source_date_epoch = int(required_env("SOURCE_DATE_EPOCH"), 10)
+        recorded_commit_epoch = int(required_env("ECLIPSE_SOURCE_COMMIT_TIMESTAMP_EPOCH"), 10)
+        build_version = int(required_env("KBUILD_BUILD_VERSION"), 10)
+    except (ValueError, subprocess.CalledProcessError) as error:
+        fail(f"could not verify deterministic source/build metadata: {error}")
+
+    deterministic_build = {
+        "kbuild_build_user": required_env("KBUILD_BUILD_USER"),
+        "kbuild_build_host": required_env("KBUILD_BUILD_HOST"),
+        "kbuild_build_timestamp": required_env("KBUILD_BUILD_TIMESTAMP"),
+        "kbuild_build_version": build_version,
+        "source_date_epoch": source_date_epoch,
+        "source_commit_timestamp_epoch": recorded_commit_epoch,
+        "source_commit_timestamp_derivation": required_env(
+            "ECLIPSE_SOURCE_COMMIT_TIMESTAMP_DERIVATION"
+        ),
+        "kernelrelease": required_env("ECLIPSE_KERNELRELEASE"),
+        "output_directory_clean": required_env("ECLIPSE_BUILD_OUTPUT_CLEAN") == "true",
+        "tz": required_env("TZ"),
+        "lc_all": required_env("LC_ALL"),
+    }
+    try:
+        validate_deterministic_metadata(deterministic_build)
+    except ValueError as error:
+        fail(str(error))
+    if commit_timestamp_epoch != recorded_commit_epoch:
+        fail(
+            "recorded source commit timestamp does not match git show -s --format=%ct: "
+            f"manifest={recorded_commit_epoch} git={commit_timestamp_epoch}"
+        )
 
     input_hash = sha256(input_config)
     if input_hash != expected_input_hash:
@@ -78,7 +129,18 @@ def main():
         f"Input config SHA-256: {input_hash}",
         resolved_hash,
         image_hash,
+        f"Pinned source commit committer timestamp epoch ({TIMESTAMP_DERIVATION}): {commit_timestamp_epoch}",
+        f"KBUILD_BUILD_USER={deterministic_build['kbuild_build_user']}",
+        f"KBUILD_BUILD_HOST={deterministic_build['kbuild_build_host']}",
+        f"KBUILD_BUILD_TIMESTAMP={deterministic_build['kbuild_build_timestamp']}",
+        f"KBUILD_BUILD_VERSION={deterministic_build['kbuild_build_version']}",
+        f"SOURCE_DATE_EPOCH={deterministic_build['source_date_epoch']}",
+        f"TZ={deterministic_build['tz']}",
+        f"LC_ALL={deterministic_build['lc_all']}",
+        f"Effective kernelrelease: {deterministic_build['kernelrelease']}",
+        "Build output directory initially clean: true",
         "RESULT: PASS",
+        f"Build environment JSON: {build_environment_path} SHA-256={build_environment_hash}",
     )
     for value in required_log_values:
         if value not in log_text:
@@ -97,17 +159,15 @@ def main():
         fail("build command must be a non-empty JSON array of non-empty argv strings")
     if build_command[0] != "make" or build_command[-1] != "Image":
         fail("recorded build argv does not identify the executed make Image command")
+    if not all(arg in build_command for arg in ("ARCH=arm64", "CROSS_COMPILE=aarch64-linux-gnu-", "-j1")):
+        fail("recorded build argv changed the ARM64 cross-build or fixed -j1 baseline")
     if f"Build command argv: {json.dumps(build_command)}" not in log_text:
         fail("build log does not contain the exact recorded build argv")
 
     timestamp_path = nonempty_file(workspace / "build-timestamp-utc.txt")
     build_timestamp = timestamp_path.read_text(encoding="utf-8").strip()
-    try:
-        parsed_timestamp = datetime.datetime.fromisoformat(build_timestamp.replace("Z", "+00:00"))
-    except ValueError as error:
-        fail(f"build timestamp is not ISO-8601: {error}")
-    if not build_timestamp.endswith("Z") or parsed_timestamp.utcoffset() != datetime.timedelta(0):
-        fail("build timestamp must be expressed in UTC with a trailing Z")
+    if build_timestamp != timestamp_for_epoch(source_date_epoch):
+        fail("build timestamp file does not match the deterministic KBUILD_BUILD_TIMESTAMP")
 
     run_id = required_env("ECLIPSE_GITHUB_RUN_ID")
     run_attempt = required_env("ECLIPSE_GITHUB_RUN_ATTEMPT")
@@ -128,7 +188,7 @@ def main():
         fail("build log does not contain the recorded GCC and binutils versions")
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "github": {
             "repository": required_env("ECLIPSE_GITHUB_REPOSITORY"),
             "run_id": int(run_id),
@@ -173,6 +233,12 @@ def main():
             "gcc": gcc_version,
             "binutils": binutils_version,
         },
+        "build_environment": {
+            "path": str(build_environment_path),
+            "sha256": build_environment_hash,
+            "fingerprint": build_environment,
+        },
+        "deterministic_build": deterministic_build,
         "build_timestamp_utc": build_timestamp,
     }
 

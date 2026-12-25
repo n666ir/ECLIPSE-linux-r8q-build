@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+      id-token: write
+      attestations: write
 
     env:
       SOURCE_COMMIT: 41f3d5e9c3a99c9f7c3ec6e72e0df3449c798709
@@ -24,10 +26,36 @@ jobs:
       SOURCE_DIR: /tmp/eclipse-linux-src
       OUTPUT_DIR: /tmp/eclipse-linux-out
       CONFIG_SHA256: a3f49fbd3593b6bc8ef60a080e239baa9de1ad0ce0b80e55aca84e1881b0c0a7
+      ARCH: arm64
+      CROSS_COMPILE: aarch64-linux-gnu-
+      LOCALVERSION: ""
+      MAKEFLAGS: ""
+      MFLAGS: ""
+      GNUMAKEFLAGS: ""
+      KCFLAGS: ""
+      KAFLAGS: ""
+      KCPPFLAGS: ""
+      HOSTCFLAGS: ""
+      HOSTCXXFLAGS: ""
+      HOSTLDFLAGS: ""
+      LLVM: ""
+      KBUILD_BUILD_USER: eclipse-builder
+      KBUILD_BUILD_HOST: eclipse-r8q
+      KBUILD_BUILD_VERSION: "1"
+      TZ: UTC
+      LANG: C
+      LC_ALL: C
 
     steps:
+      - name: Reject unapproved workflow dispatch ref
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          echo "FAIL: ECLIPSE builds may only run from refs/heads/main" >&2
+          exit 1
+
       - name: Checkout orchestrator
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
 
@@ -108,13 +136,54 @@ jobs:
           echo "Checked out source commit: $actual" | tee -a "$GITHUB_WORKSPACE/build.log"
           test "$actual" = "$SOURCE_COMMIT"
 
+          source_commit_timestamp_epoch="$(git -C "$SOURCE_DIR" show -s --format=%ct "$SOURCE_COMMIT")"
+          kbuild_timestamp="$(python3 "$GITHUB_WORKSPACE/scripts/deterministic_build_metadata.py" timestamp "$source_commit_timestamp_epoch")"
+          parsed_epoch="$(date -u -d "$kbuild_timestamp" +%s)"
+          if [ "$parsed_epoch" != "$source_commit_timestamp_epoch" ]; then
+            echo "FAIL: KBUILD_BUILD_TIMESTAMP does not round-trip through GNU date -d" | tee -a "$GITHUB_WORKSPACE/build.log"
+            exit 1
+          fi
+          {
+            echo "SOURCE_DATE_EPOCH=$source_commit_timestamp_epoch"
+            echo "KBUILD_BUILD_TIMESTAMP=$kbuild_timestamp"
+            echo "ECLIPSE_SOURCE_COMMIT_TIMESTAMP_EPOCH=$source_commit_timestamp_epoch"
+            echo "ECLIPSE_SOURCE_COMMIT_TIMESTAMP_DERIVATION=git-show-committer-epoch:%ct"
+          } >> "$GITHUB_ENV"
+          printf '%s\n' \
+            "Pinned source commit committer timestamp epoch (git-show-committer-epoch:%ct): $source_commit_timestamp_epoch" \
+            "SOURCE_DATE_EPOCH=$source_commit_timestamp_epoch" \
+            "KBUILD_BUILD_TIMESTAMP=$kbuild_timestamp" \
+            "KBUILD_BUILD_USER=$KBUILD_BUILD_USER" \
+            "KBUILD_BUILD_HOST=$KBUILD_BUILD_HOST" \
+            "KBUILD_BUILD_VERSION=$KBUILD_BUILD_VERSION" \
+            "TZ=$TZ" \
+            "LC_ALL=$LC_ALL" | tee -a "$GITHUB_WORKSPACE/build.log"
+          printf '%s\n' "$kbuild_timestamp" > "$GITHUB_WORKSPACE/build-timestamp-utc.txt"
+
+      - name: Validate and fingerprint build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/fingerprint_build_environment.py \
+            --output "$GITHUB_WORKSPACE/build-environment.json" 2>&1 \
+            | tee -a "$GITHUB_WORKSPACE/build.log"
+
       - name: Verify input config and prepare output
         shell: bash
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
           echo "$CONFIG_SHA256  config/r8q-efi.config" | sha256sum --check -
-          mkdir -p "$OUTPUT_DIR"
+          if [ -e "$OUTPUT_DIR" ]; then
+            if [ ! -d "$OUTPUT_DIR" ] || [ -n "$(find "$OUTPUT_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+              echo "FAIL: output directory exists and is not clean: $OUTPUT_DIR" | tee -a "$GITHUB_WORKSPACE/build.log"
+              exit 1
+            fi
+          else
+            mkdir -p "$OUTPUT_DIR"
+          fi
+          echo "ECLIPSE_BUILD_OUTPUT_CLEAN=true" >> "$GITHUB_ENV"
+          echo "Build output directory initially clean: true" | tee -a "$GITHUB_WORKSPACE/build.log"
           cp config/r8q-efi.config "$OUTPUT_DIR/.config"
           copied="$(sha256sum "$OUTPUT_DIR/.config" | awk '{print $1}')"
           test "$copied" = "$CONFIG_SHA256"
@@ -137,6 +206,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 scripts/fingerprint_build_environment.py --check-only \
+            --fingerprint "$GITHUB_WORKSPACE/build-environment.json"
           {
             echo
             echo "Running olddefconfig"
@@ -155,12 +226,22 @@ jobs:
               fi
               echo "CONFIG_${symbol}=y"
             done
+            kernelrelease="$(make -s -C "$SOURCE_DIR" O="$OUTPUT_DIR" ARCH=arm64 \
+              CROSS_COMPILE=aarch64-linux-gnu- kernelrelease)"
+            if [ -z "$kernelrelease" ]; then
+              echo "FAIL: kernelrelease is empty"
+              exit 1
+            fi
+            echo "Effective kernelrelease: $kernelrelease"
+            echo "ECLIPSE_KERNELRELEASE=$kernelrelease" >> "$GITHUB_ENV"
           } 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
 
       - name: Build only the ARM64 Image target
         shell: bash
         run: |
           set -euo pipefail
+          python3 scripts/fingerprint_build_environment.py --check-only \
+            --fingerprint "$GITHUB_WORKSPACE/build-environment.json"
           mem_kb="$(awk '/MemAvailable/ {print $2; exit}' /proc/meminfo)"
           cpu_count="$(nproc)"
           if ! [[ "$mem_kb" =~ ^[0-9]+$ ]] || [ "$cpu_count" -lt 1 ]; then
@@ -168,14 +249,7 @@ jobs:
             exit 1
           fi
           jobs=1
-          # Keep one job by default. Allow two only on a runner with at least
-          # four CPUs and 12 GiB currently available; cap parallelism at two.
-          if [ "$cpu_count" -ge 4 ] && [ "$mem_kb" -ge $((12 * 1024 * 1024)) ]; then
-            jobs=2
-          fi
-          echo "Conservative job count: $jobs (MemAvailable=$mem_kb KiB, CPUs=$cpu_count, hard cap=2)" | tee -a "$GITHUB_WORKSPACE/build.log"
-          build_timestamp_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-          printf '%s\n' "$build_timestamp_utc" > "$GITHUB_WORKSPACE/build-timestamp-utc.txt"
+          echo "Conservative job count: $jobs (MemAvailable=$mem_kb KiB, CPUs=$cpu_count; build baseline fixes -j1)" | tee -a "$GITHUB_WORKSPACE/build.log"
           build_command=(make -C "$SOURCE_DIR" "O=$OUTPUT_DIR" ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- "-j$jobs" Image)
           python3 - "$GITHUB_WORKSPACE/build-command.json" "${build_command[@]}" <<'PY'
@@ -320,6 +394,7 @@ jobs:
             "$GITHUB_WORKSPACE/inspection-report.txt"
             "$GITHUB_WORKSPACE/build-command.json"
             "$GITHUB_WORKSPACE/build-timestamp-utc.txt"
+            "$GITHUB_WORKSPACE/build-environment.json"
           )
           for path in "${required[@]}"; do
             if [ ! -f "$path" ] || [ ! -s "$path" ]; then
@@ -355,6 +430,7 @@ jobs:
             "/tmp/eclipse-linux-out/arch/arm64/boot/Image"
             "/tmp/eclipse-linux-out/.config"
             "$GITHUB_WORKSPACE/config/r8q-efi.config"
+            "$GITHUB_WORKSPACE/build-environment.json"
             "$GITHUB_WORKSPACE/build.log"
             "$GITHUB_WORKSPACE/inspection-report.txt"
             "$GITHUB_WORKSPACE/build-manifest.json"
@@ -384,9 +460,55 @@ jobs:
           fi
           echo "complete=true" >> "$GITHUB_OUTPUT"
 
-      - name: Upload complete build artifact
+      - name: Create signed Image provenance predicate
         if: always() && steps.artifact_preflight.outputs.complete == 'true'
-        uses: actions/upload-artifact@v4
+        shell: bash
+        env:
+          ECLIPSE_REPOSITORY: ${{ github.repository }}
+          ECLIPSE_SOURCE_COMMIT: ${{ env.SOURCE_COMMIT }}
+          ECLIPSE_WORKFLOW_PATH: .github/workflows/eclipse-linux-efi-build.yml
+          ECLIPSE_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          ECLIPSE_WORKFLOW_REF: ${{ github.workflow_ref }}
+          ECLIPSE_REF: ${{ github.ref }}
+          ECLIPSE_RUN_ID: ${{ github.run_id }}
+          ECLIPSE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          ECLIPSE_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          image = pathlib.Path(os.environ["OUTPUT_DIR"]) / "arch/arm64/boot/Image"
+          predicate = {
+              "schema": "https://eclipse.example/attestation/image-build/v1",
+              "repository": os.environ["ECLIPSE_REPOSITORY"],
+              "source": {"repository": os.environ["SOURCE_URL"], "commit": os.environ["ECLIPSE_SOURCE_COMMIT"]},
+              "workflow": {"path": os.environ["ECLIPSE_WORKFLOW_PATH"], "sha": os.environ["ECLIPSE_WORKFLOW_SHA"], "ref": os.environ["ECLIPSE_WORKFLOW_REF"]},
+              "invocation": {"run_id": int(os.environ["ECLIPSE_RUN_ID"]), "run_attempt": int(os.environ["ECLIPSE_RUN_ATTEMPT"]), "event": os.environ["ECLIPSE_EVENT_NAME"], "ref": os.environ["ECLIPSE_REF"]},
+              "image": {"path": "arch/arm64/boot/Image", "size_bytes": image.stat().st_size, "sha256": hashlib.sha256(image.read_bytes()).hexdigest()},
+              "input_config_sha256": os.environ["CONFIG_SHA256"],
+          }
+          pathlib.Path("image-attestation-predicate.json").write_text(json.dumps(predicate, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+
+      - name: Sign Image provenance with GitHub Artifact Attestations
+        id: image_attestation
+        if: always() && steps.artifact_preflight.outputs.complete == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: /tmp/eclipse-linux-out/arch/arm64/boot/Image
+          predicate-type: https://eclipse.example/attestation/image-build/v1
+          predicate-path: image-attestation-predicate.json
+
+      - name: Preserve signed attestation bundle
+        if: always() && steps.image_attestation.outputs.bundle-path != ''
+        shell: bash
+        env:
+          BUNDLE_PATH: ${{ steps.image_attestation.outputs.bundle-path }}
+        run: cp -- "$BUNDLE_PATH" "$GITHUB_WORKSPACE/image-attestation.bundle.json"
+
+      - name: Upload complete build artifact
+        if: always() && steps.artifact_preflight.outputs.complete == 'true' && steps.image_attestation.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: eclipse-phase3.5-linux-efi-image-${{ github.run_id }}
           if-no-files-found: error
@@ -396,19 +518,23 @@ jobs:
             /tmp/eclipse-linux-out/arch/arm64/boot/Image
             /tmp/eclipse-linux-out/.config
             config/r8q-efi.config
+            build-environment.json
             build.log
             inspection-report.txt
             build-manifest.json
+            image-attestation-predicate.json
+            image-attestation.bundle.json
 
-      - name: Upload diagnostics for incomplete build
-        if: always() && steps.artifact_preflight.outputs.complete != 'true'
-        uses: actions/upload-artifact@v4
+      - name: Upload diagnostics for incomplete or unsigned build
+        if: always() && (steps.artifact_preflight.outputs.complete != 'true' || steps.image_attestation.outcome != 'success')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: eclipse-phase3.5-linux-efi-diagnostics-incomplete-${{ github.run_id }}
           if-no-files-found: warn
           retention-days: 14
           path: |
             config/r8q-efi.config
+            build-environment.json
             build.log
             inspection-report.txt
             build-manifest.json
