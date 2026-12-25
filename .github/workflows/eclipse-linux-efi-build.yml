@@ -283,16 +283,57 @@ jobs:
                     f"Characteristics=0x{section_flags:08x} Executable={executable}")
           PY
 
-      - name: Upload build artifacts
+      - name: Verify required artifact files
+        id: artifact_preflight
         if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="/tmp/eclipse-linux-out/arch/arm64/boot/Image"
+          config="/tmp/eclipse-linux-out/.config"
+          missing=0
+          for path in "$image" "$config"; do
+            if [ ! -f "$path" ]; then
+              echo "FAIL: required artifact is missing or not a regular file: $path"
+              missing=1
+              continue
+            fi
+            if [ ! -s "$path" ]; then
+              echo "FAIL: required artifact is empty: $path"
+              missing=1
+              continue
+            fi
+            stat -c 'File: %n | Size: %s bytes' "$path"
+            sha256sum "$path"
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "complete=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload complete build artifact
+        if: always() && steps.artifact_preflight.outputs.complete == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: eclipse-phase3.5-linux-efi-image-${{ github.run_id }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            /tmp/eclipse-linux-out/arch/arm64/boot/Image
+            /tmp/eclipse-linux-out/.config
+            config/r8q-efi.config
+            build.log
+            inspection-report.txt
+
+      - name: Upload diagnostics for incomplete build
+        if: always() && steps.artifact_preflight.outputs.complete != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eclipse-phase3.5-linux-efi-diagnostics-incomplete-${{ github.run_id }}
           if-no-files-found: warn
           retention-days: 14
           path: |
-            ${{ runner.temp }}/eclipse-linux-out/arch/arm64/boot/Image
-            ${{ runner.temp }}/eclipse-linux-out/.config
             config/r8q-efi.config
             build.log
             inspection-report.txt
