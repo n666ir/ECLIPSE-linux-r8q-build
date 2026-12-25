@@ -21,8 +21,8 @@ jobs:
     env:
       SOURCE_COMMIT: 41f3d5e9c3a99c9f7c3ec6e72e0df3449c798709
       SOURCE_URL: https://gitlab.com/vanadium-oss/sm8250/mainline/linux.git
-      SOURCE_DIR: ${{ runner.temp }}/eclipse-linux-src
-      OUTPUT_DIR: ${{ runner.temp }}/eclipse-linux-out
+      SOURCE_DIR: /tmp/eclipse-linux-src
+      OUTPUT_DIR: /tmp/eclipse-linux-out
       CONFIG_SHA256: a3f49fbd3593b6bc8ef60a080e239baa9de1ad0ce0b80e55aca84e1881b0c0a7
 
     steps:
