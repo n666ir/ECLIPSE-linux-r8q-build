@@ -25,6 +25,7 @@ jobs:
       SOURCE_URL: https://gitlab.com/vanadium-oss/sm8250/mainline/linux.git
       SOURCE_DIR: /tmp/eclipse-linux-src
       OUTPUT_DIR: /tmp/eclipse-linux-out
+      ECLIPSE_MANIFEST_PATH: ${{ github.workspace }}/build-manifest.json
       CONFIG_SHA256: a3f49fbd3593b6bc8ef60a080e239baa9de1ad0ce0b80e55aca84e1881b0c0a7
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
@@ -385,7 +386,9 @@ jobs:
           ECLIPSE_RUNNER_ARCH: ${{ runner.arch }}
         run: |
           set -euo pipefail
-          rm -f -- "$GITHUB_WORKSPACE/build-manifest.json"
+          manifest_path="$ECLIPSE_MANIFEST_PATH"
+          printf 'Resolved manifest path: %s\n' "$manifest_path"
+          rm -f -- "$manifest_path"
           required=(
             "$OUTPUT_DIR/arch/arm64/boot/Image"
             "$OUTPUT_DIR/.config"
@@ -409,11 +412,21 @@ jobs:
             echo "complete=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          python3 scripts/create-build-manifest.py
+          if ! python3 scripts/create-build-manifest.py; then
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          printf 'Checking generated manifest path: %s\n' "$manifest_path"
+          if [ ! -f "$manifest_path" ]; then
+            echo "Manifest generation failed: expected path is missing or not a regular file: $manifest_path" >&2
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           if ! python3 scripts/verify-build-manifest.py \
               --artifact-root / \
-              --manifest "$GITHUB_WORKSPACE/build-manifest.json"; then
-            rm -f -- "$GITHUB_WORKSPACE/build-manifest.json"
+              --manifest "$manifest_path"; then
+            rm -f -- "$manifest_path"
+            echo "complete=false" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           echo "complete=true" >> "$GITHUB_OUTPUT"
@@ -433,7 +446,7 @@ jobs:
             "$GITHUB_WORKSPACE/build-environment.json"
             "$GITHUB_WORKSPACE/build.log"
             "$GITHUB_WORKSPACE/inspection-report.txt"
-            "$GITHUB_WORKSPACE/build-manifest.json"
+            "$ECLIPSE_MANIFEST_PATH"
           )
           missing=0
           for path in "${required[@]}"; do
@@ -461,7 +474,7 @@ jobs:
           echo "complete=true" >> "$GITHUB_OUTPUT"
 
       - name: Create signed Image provenance predicate
-        if: always() && steps.artifact_preflight.outputs.complete == 'true'
+        if: always() && steps.provenance_manifest.outputs.complete == 'true' && steps.artifact_preflight.outputs.complete == 'true'
         shell: bash
         env:
           ECLIPSE_REPOSITORY: ${{ github.repository }}
@@ -492,7 +505,7 @@ jobs:
 
       - name: Sign Image provenance with GitHub Artifact Attestations
         id: image_attestation
-        if: always() && steps.artifact_preflight.outputs.complete == 'true'
+        if: always() && steps.provenance_manifest.outputs.complete == 'true' && steps.artifact_preflight.outputs.complete == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: /tmp/eclipse-linux-out/arch/arm64/boot/Image
@@ -521,7 +534,7 @@ jobs:
             build-environment.json
             build.log
             inspection-report.txt
-            build-manifest.json
+            ${{ env.ECLIPSE_MANIFEST_PATH }}
             image-attestation-predicate.json
             image-attestation.bundle.json
 
@@ -537,5 +550,5 @@ jobs:
             build-environment.json
             build.log
             inspection-report.txt
-            build-manifest.json
+            ${{ env.ECLIPSE_MANIFEST_PATH }}
 

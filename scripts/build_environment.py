@@ -155,6 +155,18 @@ def validate_effective_environment(environment: dict) -> dict:
     return environment
 
 
+def effective_environment(environment: dict[str, str]) -> dict[str, str]:
+    """Return the allowlisted build environment after policy validation."""
+    validate_effective_environment(environment)
+    return {
+        **EXPECTED_ENVIRONMENT,
+        "KBUILD_BUILD_TIMESTAMP": environment["KBUILD_BUILD_TIMESTAMP"],
+        "SOURCE_DATE_EPOCH": environment["SOURCE_DATE_EPOCH"],
+        "PATH": environment["PATH"],
+        "HOME": environment["HOME"],
+    }
+
+
 def validate_tool_fingerprint(tool: object) -> dict:
     if not isinstance(tool, dict):
         raise ValueError("toolchain entry must be an object")

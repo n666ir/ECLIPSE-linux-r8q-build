@@ -35,6 +35,19 @@ def nonempty_file(path):
     return path
 
 
+def manifest_destination(workspace, configured_path):
+    """Resolve the configured path and preserve the established artifact name."""
+    workspace = pathlib.Path(workspace).resolve()
+    expected = workspace / "build-manifest.json"
+    destination = pathlib.Path(configured_path).resolve()
+    if destination != expected:
+        fail(
+            "configured manifest path must be the canonical workspace artifact path: "
+            f"configured={destination} expected={expected}"
+        )
+    return destination
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -52,6 +65,9 @@ def first_version_line(command):
 
 def main():
     workspace = pathlib.Path(required_env("GITHUB_WORKSPACE")).resolve()
+    destination = manifest_destination(
+        workspace, required_env("ECLIPSE_MANIFEST_PATH")
+    )
     source_dir = pathlib.Path(required_env("SOURCE_DIR")).resolve()
     output_dir = pathlib.Path(required_env("OUTPUT_DIR")).resolve()
     expected_source = required_env("SOURCE_COMMIT").lower()
@@ -242,7 +258,6 @@ def main():
         "build_timestamp_utc": build_timestamp,
     }
 
-    destination = workspace / "build-manifest.json"
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=workspace, prefix=".build-manifest-", delete=False
     ) as temporary:
@@ -250,6 +265,7 @@ def main():
         temporary.write("\n")
         temporary_path = pathlib.Path(temporary.name)
     temporary_path.replace(destination)
+    print(f"Resolved manifest path: {destination}")
     print(f"Generated complete provenance manifest: {destination}")
     print(f"Image SHA-256: {image_hash}")
     print(f"Resolved config SHA-256: {resolved_hash}")

@@ -18,7 +18,6 @@ import tempfile
 
 from build_environment import (
     EXPECTED_ACTIONS,
-    EXPECTED_ENVIRONMENT,
     EXPECTED_WORKFLOW_USES,
     COMPILER_COMPONENTS,
     POLICY_ID,
@@ -26,7 +25,7 @@ from build_environment import (
     REQUIRED_PACKAGES,
     TOOL_SPECS,
     compare_live_fingerprint,
-    validate_effective_environment,
+    effective_environment,
     validate_fingerprint,
 )
 
@@ -150,17 +149,6 @@ def read_os_release(path: pathlib.Path = pathlib.Path("/etc/os-release")) -> dic
         record[key] = values[0] if values else ""
     return {key: record[key] for key in ("ID", "VERSION_ID", "PRETTY_NAME", "VERSION_CODENAME")
             if key in record}
-
-
-def effective_environment(environment: dict[str, str]) -> dict[str, str]:
-    validate_effective_environment(environment)
-    return {
-        **EXPECTED_ENVIRONMENT,
-        "KBUILD_BUILD_TIMESTAMP": environment["KBUILD_BUILD_TIMESTAMP"],
-        "SOURCE_DATE_EPOCH": environment["SOURCE_DATE_EPOCH"],
-        "PATH": environment["PATH"],
-        "HOME": environment["HOME"],
-    }
 
 
 def collect_fingerprint(environment: dict[str, str] | None = None,
