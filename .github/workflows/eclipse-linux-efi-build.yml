@@ -86,6 +86,8 @@ jobs:
             echo
             echo "Cross compiler:"
             aarch64-linux-gnu-gcc --version | sed -n '1p'
+            echo "Cross binutils linker:"
+            aarch64-linux-gnu-ld --version | sed -n '1p'
             echo
             echo "Host tools:"
             gcc --version | sed -n '1p'
@@ -172,9 +174,19 @@ jobs:
             jobs=2
           fi
           echo "Conservative job count: $jobs (MemAvailable=$mem_kb KiB, CPUs=$cpu_count, hard cap=2)" | tee -a "$GITHUB_WORKSPACE/build.log"
-          make -C "$SOURCE_DIR" O="$OUTPUT_DIR" ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-gnu- -j"$jobs" Image \
-            2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
+          build_timestamp_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          printf '%s\n' "$build_timestamp_utc" > "$GITHUB_WORKSPACE/build-timestamp-utc.txt"
+          build_command=(make -C "$SOURCE_DIR" "O=$OUTPUT_DIR" ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- "-j$jobs" Image)
+          python3 - "$GITHUB_WORKSPACE/build-command.json" "${build_command[@]}" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]) + "\n", encoding="utf-8")
+          PY
+          echo "Build command argv: $(cat "$GITHUB_WORKSPACE/build-command.json")" | tee -a "$GITHUB_WORKSPACE/build.log"
+          "${build_command[@]}" 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
 
       - name: Inspect ARM64 and PE/COFF headers
         shell: bash
@@ -283,16 +295,72 @@ jobs:
                     f"Characteristics=0x{section_flags:08x} Executable={executable}")
           PY
 
+      - name: Generate and verify build provenance manifest
+        id: provenance_manifest
+        if: always()
+        shell: bash
+        env:
+          ECLIPSE_GITHUB_REPOSITORY: ${{ github.repository }}
+          ECLIPSE_GITHUB_RUN_ID: ${{ github.run_id }}
+          ECLIPSE_GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          ECLIPSE_GITHUB_WORKFLOW: ${{ github.workflow }}
+          ECLIPSE_GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+          ECLIPSE_GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          ECLIPSE_GITHUB_REF: ${{ github.ref }}
+          ECLIPSE_RUNNER_OS: ${{ runner.os }}
+          ECLIPSE_RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          rm -f -- "$GITHUB_WORKSPACE/build-manifest.json"
+          required=(
+            "$OUTPUT_DIR/arch/arm64/boot/Image"
+            "$OUTPUT_DIR/.config"
+            "$GITHUB_WORKSPACE/config/r8q-efi.config"
+            "$GITHUB_WORKSPACE/build.log"
+            "$GITHUB_WORKSPACE/inspection-report.txt"
+            "$GITHUB_WORKSPACE/build-command.json"
+            "$GITHUB_WORKSPACE/build-timestamp-utc.txt"
+          )
+          for path in "${required[@]}"; do
+            if [ ! -f "$path" ] || [ ! -s "$path" ]; then
+              echo "Manifest not generated: required input is missing, non-regular, or empty: $path"
+              echo "complete=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          if ! grep -Fqx 'RESULT: PASS' "$GITHUB_WORKSPACE/build.log" || \
+             ! grep -Fqx 'RESULT: PASS' "$GITHUB_WORKSPACE/inspection-report.txt"; then
+            echo "Manifest not generated: build log and inspection report must both record RESULT: PASS"
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/create-build-manifest.py
+          if ! python3 scripts/verify-build-manifest.py \
+              --artifact-root / \
+              --manifest "$GITHUB_WORKSPACE/build-manifest.json"; then
+            rm -f -- "$GITHUB_WORKSPACE/build-manifest.json"
+            exit 1
+          fi
+          echo "complete=true" >> "$GITHUB_OUTPUT"
+
       - name: Verify required artifact files
         id: artifact_preflight
         if: always()
         shell: bash
+        env:
+          MANIFEST_READY: ${{ steps.provenance_manifest.outputs.complete }}
         run: |
           set -euo pipefail
-          image="/tmp/eclipse-linux-out/arch/arm64/boot/Image"
-          config="/tmp/eclipse-linux-out/.config"
+          required=(
+            "/tmp/eclipse-linux-out/arch/arm64/boot/Image"
+            "/tmp/eclipse-linux-out/.config"
+            "$GITHUB_WORKSPACE/config/r8q-efi.config"
+            "$GITHUB_WORKSPACE/build.log"
+            "$GITHUB_WORKSPACE/inspection-report.txt"
+            "$GITHUB_WORKSPACE/build-manifest.json"
+          )
           missing=0
-          for path in "$image" "$config"; do
+          for path in "${required[@]}"; do
             if [ ! -f "$path" ]; then
               echo "FAIL: required artifact is missing or not a regular file: $path"
               missing=1
@@ -306,6 +374,10 @@ jobs:
             stat -c 'File: %n | Size: %s bytes' "$path"
             sha256sum "$path"
           done
+          if [ "$MANIFEST_READY" != true ]; then
+            echo "FAIL: provenance manifest was not generated and verified"
+            missing=1
+          fi
           if [ "$missing" -ne 0 ]; then
             echo "complete=false" >> "$GITHUB_OUTPUT"
             exit 1
@@ -326,6 +398,7 @@ jobs:
             config/r8q-efi.config
             build.log
             inspection-report.txt
+            build-manifest.json
 
       - name: Upload diagnostics for incomplete build
         if: always() && steps.artifact_preflight.outputs.complete != 'true'
@@ -338,4 +411,5 @@ jobs:
             config/r8q-efi.config
             build.log
             inspection-report.txt
+            build-manifest.json
 
